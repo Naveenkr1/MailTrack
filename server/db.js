@@ -2,18 +2,36 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
+const requestedDbMode = (process.env.DB_MODE || '').trim().toLowerCase();
+const useTursoExplicitlyDisabled = requestedDbMode === 'sqlite' || requestedDbMode === 'local';
+
 let turso = null;
-try {
-  if (process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN) {
-    const { createClient } = require('@libsql/client');
-    turso = createClient({
-      url: process.env.TURSO_DATABASE_URL,
-      authToken: process.env.TURSO_AUTH_TOKEN
-    });
-    console.log('[TURSO] 🚀 Connected to Turso Cloud Database: ' + process.env.TURSO_DATABASE_URL);
+if (!useTursoExplicitlyDisabled) {
+  try {
+    if (process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN) {
+      const { createClient } = require('@libsql/client');
+      turso = createClient({
+        url: process.env.TURSO_DATABASE_URL,
+        authToken: process.env.TURSO_AUTH_TOKEN
+      });
+      console.log('[TURSO] 🚀 Connected to Turso Cloud Database: ' + process.env.TURSO_DATABASE_URL);
+    }
+  } catch (e) {
+    console.warn('[TURSO] Notice: Could not init Turso client:', e.message);
   }
-} catch (e) {
-  console.warn('[TURSO] Notice: Could not init Turso client:', e.message);
+} else {
+  console.log('[DB] Running in local SQLite mode (DB_MODE=' + requestedDbMode + ').');
+}
+
+function logDbError(context, err) {
+  const msg = err && err.message ? err.message : String(err);
+  console.error(`[DB ERROR] ${context}:`, msg);
+}
+
+function getDbStatus() {
+  if (turso) return { mode: 'turso', connected: true };
+  if (db) return { mode: 'sqlite', connected: true };
+  return { mode: 'none', connected: false };
 }
 
 let db = null;
@@ -111,12 +129,16 @@ async function findUserById(id) {
     try {
       const res = await turso.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [id] });
       return res.rows[0] || null;
-    } catch {}
+    } catch (err) {
+      logDbError('findUserById(turso)', err);
+    }
   }
   if (db) {
     try {
       return db.prepare('SELECT * FROM users WHERE id = ?').get(id) || null;
-    } catch {}
+    } catch (err) {
+      logDbError('findUserById(sqlite)', err);
+    }
   }
   return null;
 }
@@ -127,12 +149,16 @@ async function findUserByGoogleId(googleId) {
     try {
       const res = await turso.execute({ sql: 'SELECT * FROM users WHERE google_id = ?', args: [googleId] });
       return res.rows[0] || null;
-    } catch {}
+    } catch (err) {
+      logDbError('findUserByGoogleId(turso)', err);
+    }
   }
   if (db) {
     try {
       return db.prepare('SELECT * FROM users WHERE google_id = ?').get(googleId) || null;
-    } catch {}
+    } catch (err) {
+      logDbError('findUserByGoogleId(sqlite)', err);
+    }
   }
   return null;
 }
@@ -144,12 +170,16 @@ async function findUserByEmail(email) {
     try {
       const res = await turso.execute({ sql: 'SELECT * FROM users WHERE LOWER(email) = LOWER(?)', args: [normalized] });
       return res.rows[0] || null;
-    } catch {}
+    } catch (err) {
+      logDbError('findUserByEmail(turso)', err);
+    }
   }
   if (db) {
     try {
       return db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)').get(normalized) || null;
-    } catch {}
+    } catch (err) {
+      logDbError('findUserByEmail(sqlite)', err);
+    }
   }
   return null;
 }
@@ -161,20 +191,35 @@ async function findUserByApiKey(apiKey) {
     try {
       const res = await turso.execute({ sql: 'SELECT * FROM users WHERE api_key = ?', args: [normalized] });
       return res.rows[0] || null;
-    } catch {}
+    } catch (err) {
+      logDbError('findUserByApiKey(turso)', err);
+    }
   }
   if (db) {
     try {
       return db.prepare('SELECT * FROM users WHERE api_key = ?').get(normalized) || null;
-    } catch {}
+    } catch (err) {
+      logDbError('findUserByApiKey(sqlite)', err);
+    }
   }
   return null;
 }
 
 async function createOrUpdateUser({ googleId, email, name, avatarUrl }) {
   const normalizedEmail = (email || '').trim().toLowerCase();
-  const existing = await findUserByEmail(normalizedEmail);
+  if (!normalizedEmail) {
+    throw new Error('Cannot create user without a valid email address.');
+  }
+  if (!turso && !db) {
+    throw new Error('Database is not initialized. Please check server storage configuration.');
+  }
+
+  let existing = await findUserByEmail(normalizedEmail);
+  if (!existing && googleId) {
+    existing = await findUserByGoogleId(googleId);
+  }
   const now = new Date().toISOString();
+  let lastError = null;
 
   if (existing) {
     if (turso) {
@@ -182,27 +227,39 @@ async function createOrUpdateUser({ googleId, email, name, avatarUrl }) {
         await turso.execute({
           sql: `UPDATE users 
                 SET google_id = COALESCE(?, google_id),
+                    email = COALESCE(?, email),
                     name = COALESCE(?, name),
                     avatar_url = COALESCE(?, avatar_url),
                     last_login_at = ?
                 WHERE id = ?`,
-          args: [googleId || null, name || null, avatarUrl || null, now, existing.id]
+          args: [googleId || null, normalizedEmail, name || null, avatarUrl || null, now, existing.id]
         });
-      } catch {}
+      } catch (err) {
+        lastError = err;
+        logDbError('createOrUpdateUser:update(turso)', err);
+      }
     }
     if (db) {
       try {
         db.prepare(`
           UPDATE users 
           SET google_id = COALESCE(?, google_id),
+              email = COALESCE(?, email),
               name = COALESCE(?, name),
               avatar_url = COALESCE(?, avatar_url),
               last_login_at = ?
           WHERE id = ?
-        `).run(googleId || null, name || null, avatarUrl || null, now, existing.id);
-      } catch {}
+        `).run(googleId || null, normalizedEmail, name || null, avatarUrl || null, now, existing.id);
+      } catch (err) {
+        lastError = err;
+        logDbError('createOrUpdateUser:update(sqlite)', err);
+      }
     }
-    return findUserById(existing.id);
+    const updated = await findUserById(existing.id);
+    if (!updated) {
+      throw new Error(lastError ? `Database error updating user: ${lastError.message}` : 'Failed to reload updated user from database.');
+    }
+    return updated;
   }
 
   const userId = 'usr_' + crypto.randomBytes(12).toString('hex');
@@ -215,7 +272,10 @@ async function createOrUpdateUser({ googleId, email, name, avatarUrl }) {
               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [userId, googleId || null, normalizedEmail, name || 'User', avatarUrl || null, apiKey, now, now]
       });
-    } catch {}
+    } catch (err) {
+      lastError = err;
+      logDbError('createOrUpdateUser:insert(turso)', err);
+    }
   }
   if (db) {
     try {
@@ -223,10 +283,17 @@ async function createOrUpdateUser({ googleId, email, name, avatarUrl }) {
         INSERT INTO users (id, google_id, email, name, avatar_url, api_key, created_at, last_login_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(userId, googleId || null, normalizedEmail, name || 'User', avatarUrl || null, apiKey, now, now);
-    } catch {}
+    } catch (err) {
+      lastError = err;
+      logDbError('createOrUpdateUser:insert(sqlite)', err);
+    }
   }
 
-  return findUserById(userId);
+  const created = await findUserById(userId);
+  if (!created) {
+    throw new Error(lastError ? `Database unavailable: ${lastError.message}` : 'Failed to create user account in database.');
+  }
+  return created;
 }
 
 async function updateUserName(userId, newName) {
@@ -342,24 +409,101 @@ async function formatEmailWithRelations(emailRow) {
   };
 }
 
+function formatEmailRow(emailRow, opens = [], clicks = []) {
+  if (!emailRow) return null;
+
+  let recipients = [];
+  try {
+    recipients = JSON.parse(emailRow.recipients);
+  } catch {
+    recipients = emailRow.recipient ? emailRow.recipient.split(', ') : [];
+  }
+
+  return {
+    id: emailRow.id,
+    userId: emailRow.user_id,
+    subject: emailRow.subject,
+    recipient: emailRow.recipient,
+    recipients,
+    sender: emailRow.sender,
+    senderIp: emailRow.sender_ip,
+    senderPublicIp: emailRow.sender_public_ip,
+    threadId: emailRow.thread_id,
+    gmailMessageId: emailRow.gmail_message_id,
+    status: emailRow.status,
+    createdAt: emailRow.created_at,
+    lastOpenedAt: emailRow.last_opened_at,
+    openCount: emailRow.open_count || 0,
+    lastClickedAt: emailRow.last_clicked_at,
+    clickCount: emailRow.click_count || 0,
+    opens,
+    clicks
+  };
+}
+
 async function getUserEmails(userId) {
   if (!userId) return [];
+  let rows = [];
+  let allOpens = [];
+  let allClicks = [];
+
   if (turso) {
     try {
-      const res = await turso.execute({
-        sql: 'SELECT * FROM emails WHERE user_id = ? ORDER BY created_at DESC',
-        args: [userId]
-      });
-      return Promise.all(res.rows.map(row => formatEmailWithRelations(row)));
-    } catch {}
-  }
-  if (db) {
+      const [emailsRes, opensRes, clicksRes] = await Promise.all([
+        turso.execute({
+          sql: 'SELECT * FROM emails WHERE user_id = ? ORDER BY created_at DESC',
+          args: [userId]
+        }),
+        turso.execute({
+          sql: 'SELECT o.* FROM email_opens o INNER JOIN emails e ON e.id = o.email_id WHERE e.user_id = ? ORDER BY o.timestamp ASC',
+          args: [userId]
+        }),
+        turso.execute({
+          sql: 'SELECT c.* FROM email_clicks c INNER JOIN emails e ON e.id = c.email_id WHERE e.user_id = ? ORDER BY c.timestamp ASC',
+          args: [userId]
+        })
+      ]);
+      rows = emailsRes.rows;
+      allOpens = opensRes.rows;
+      allClicks = clicksRes.rows;
+    } catch (err) {
+      logDbError('getUserEmails(turso)', err);
+      return [];
+    }
+  } else if (db) {
     try {
-      const rows = db.prepare('SELECT * FROM emails WHERE user_id = ? ORDER BY created_at DESC').all(userId);
-      return Promise.all(rows.map(row => formatEmailWithRelations(row)));
-    } catch {}
+      rows = db.prepare('SELECT * FROM emails WHERE user_id = ? ORDER BY created_at DESC').all(userId);
+      allOpens = db.prepare('SELECT o.* FROM email_opens o INNER JOIN emails e ON e.id = o.email_id WHERE e.user_id = ? ORDER BY o.timestamp ASC').all(userId);
+      allClicks = db.prepare('SELECT c.* FROM email_clicks c INNER JOIN emails e ON e.id = c.email_id WHERE e.user_id = ? ORDER BY c.timestamp ASC').all(userId);
+    } catch (err) {
+      logDbError('getUserEmails(sqlite)', err);
+      return [];
+    }
+  } else {
+    return [];
   }
-  return [];
+
+  const opensByEmail = new Map();
+  for (const o of allOpens) {
+    let list = opensByEmail.get(o.email_id);
+    if (!list) {
+      list = [];
+      opensByEmail.set(o.email_id, list);
+    }
+    list.push(o);
+  }
+
+  const clicksByEmail = new Map();
+  for (const c of allClicks) {
+    let list = clicksByEmail.get(c.email_id);
+    if (!list) {
+      list = [];
+      clicksByEmail.set(c.email_id, list);
+    }
+    list.push(c);
+  }
+
+  return rows.map(row => formatEmailRow(row, opensByEmail.get(row.id) || [], clicksByEmail.get(row.id) || []));
 }
 
 async function getEmailById(emailId, userId) {
@@ -865,6 +1009,7 @@ async function recordClick(emailId, clickData) {
 
 module.exports = {
   db,
+  getDbStatus,
   findUserById,
   findUserByGoogleId,
   findUserByEmail,

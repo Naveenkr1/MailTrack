@@ -163,17 +163,28 @@ router.get('/google/callback', async (req, res) => {
       avatarUrl: profile.picture || null
     });
 
+    if (!user || !user.id) {
+      throw new Error('Could not save or load your user account. Please try again in a moment.');
+    }
+
     // Save OAuth access and refresh tokens for Gmail Mobile Sync if granted
     if (tokenData.access_token) {
       const expiry = Date.now() + ((tokenData.expires_in || 3600) * 1000);
-      await db.saveUserGoogleTokens(user.id, {
-        accessToken: tokenData.access_token,
-        refreshToken: tokenData.refresh_token || null,
-        expiry
-      });
+      try {
+        await db.saveUserGoogleTokens(user.id, {
+          accessToken: tokenData.access_token,
+          refreshToken: tokenData.refresh_token || null,
+          expiry
+        });
+      } catch (tokErr) {
+        console.warn('[OAuth] Non-blocking token save warning:', tokErr.message);
+      }
 
       const grantedScopes = tokenData.scope || '';
       if (grantedScopes.includes('gmail.modify')) {
+        if (typeof gmail.clearScopeDenied === 'function') {
+          gmail.clearScopeDenied(user.id);
+        }
         // Ensure Gmail checkmark labels exist immediately
         gmail.ensureLabels(user.id).catch(err => {
           console.warn('[OAuth] Non-blocking label init error:', err.message);

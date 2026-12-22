@@ -26,6 +26,14 @@ const labelCache = new Map();
 const syncedThreadStatus = new Map();
 const userLastSyncMap = new Map();
 const isSyncingMap = new Map();
+// Users whose OAuth token lacks gmail.modify scope (prevents endless 403 log/DB spam)
+const scopeDeniedUsers = new Set();
+
+function clearScopeDenied(userId) {
+  if (!userId) return;
+  scopeDeniedUsers.delete(userId);
+  labelCache.delete(userId);
+}
 
 /**
  * Obtain a valid Google Access Token for the user, auto-refreshing via refresh token if expired.
@@ -89,6 +97,9 @@ async function getValidAccessToken(userId) {
  * Ensure the "✓" and "✓✓" labels exist in the user's Gmail account with custom colors.
  */
 async function ensureLabels(userId) {
+  if (scopeDeniedUsers.has(userId)) {
+    return null;
+  }
   if (labelCache.has(userId)) {
     return labelCache.get(userId);
   }
@@ -107,6 +118,12 @@ async function ensureLabels(userId) {
 
     if (!listRes.ok) {
       const errData = await listRes.json().catch(() => ({}));
+      const errMsg = errData?.error?.message || '';
+      if (listRes.status === 403 && /insufficient authentication scopes/i.test(errMsg)) {
+        scopeDeniedUsers.add(userId);
+        console.warn(`[GMAIL API] Pausing mobile sync for ${user.email || userId} (token missing gmail.modify scope).`);
+        return null;
+      }
       console.warn('[GMAIL API] Failed to list labels:', errData);
       return null;
     }
@@ -636,6 +653,7 @@ module.exports = {
   syncAllRecentEmails,
   autoSyncUserThrottled,
   autoSyncAllUsers,
+  clearScopeDenied,
   getConnectionStatus,
   LABEL_SINGLE_NAME,
   LABEL_DOUBLE_NAME

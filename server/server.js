@@ -862,7 +862,8 @@ app.get('/api/config', (req, res) => {
 });
 
 app.get(['/api/ping', '/healthz'], (req, res) => {
-  res.json({ pong: true, status: 'ok', time: Date.now(), publicUrl: getRequestBaseUrl(req) });
+  const dbStatus = db.getDbStatus ? db.getDbStatus() : { mode: 'unknown', connected: false };
+  res.json({ pong: true, status: dbStatus.connected ? 'ok' : 'degraded', db: dbStatus, time: Date.now(), publicUrl: getRequestBaseUrl(req) });
 });
 
 // Update or disconnect personal custom domain
@@ -1306,7 +1307,7 @@ function startCloudflareTunnel() {
 // Proactive continuous auto-sync worker for Gmail mobile checkmarks
 const mobileAutoSyncTimer = setInterval(() => {
   gmail.autoSyncAllUsers().catch(() => {});
-}, 30000);
+}, 60000);
 if (mobileAutoSyncTimer.unref) mobileAutoSyncTimer.unref();
 
 if (!process.env.VERCEL && require.main === module) {
